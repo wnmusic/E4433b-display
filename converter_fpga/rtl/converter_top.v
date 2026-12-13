@@ -13,6 +13,7 @@ module converter_top #(
     output wire [5:0] lcd_g
 );
     localparam integer DEPTH = GROUPS * ROWS;
+    localparam integer ADDR_WIDTH = DEPTH > 1 ? $clog2(DEPTH) : 1;
     localparam integer H_TOTAL = H_ACTIVE + H_FRONT + H_SYNC + H_BACK;
     localparam integer V_TOTAL = V_ACTIVE + V_FRONT + V_SYNC + V_BACK;
 
@@ -47,6 +48,8 @@ module converter_top #(
     integer row, col, write_addr;
     reg [15:0] h, v;
     wire display_boundary = (h == H_TOTAL-1 && v == V_TOTAL-1);
+    wire capture_group = reset_n && capturing && clock_rise &&
+                         !frame_rise && !line_rise && col < GROUPS && write_addr < DEPTH;
 
     always @(posedge clk_27m or negedge reset_n) begin
         if (!reset_n) begin
@@ -68,9 +71,7 @@ module converter_top #(
                     row <= row + 1; col <= 0;
                 end else capturing <= 0; // malformed or incomplete line
             end else if (capturing && clock_rise) begin
-                if (col < GROUPS && write_addr < DEPTH) begin
-                    if (write_bank) bank1[write_addr] <= data_sync;
-                    else bank0[write_addr] <= data_sync;
+                if (capture_group) begin
                     write_addr <= write_addr + 1;
                     col <= col + 1;
                     if (row == ROWS-1 && col == GROUPS-1) begin
@@ -96,12 +97,30 @@ module converter_top #(
     wire [15:0] image_y = v - Y_OFFSET;
     wire lower_now = image_y >= ROWS;
     wire [15:0] source_y = lower_now ? image_y - ROWS : image_y;
-    wire [31:0] read_addr = image_now ? source_y * GROUPS + (image_x >> 2) : 0;
+    wire [ADDR_WIDTH-1:0] read_addr = source_y * GROUPS + (image_x >> 2);
+
+    // Each bank has one address port and can either read or write on an edge.
+    // Fetch a byte from the display bank once per four pixels, then hold it.
+    wire fetch_group = reset_n && display_valid && image_now && image_x[1:0] == 2'b00;
+    wire read_bank0 = fetch_group && !display_bank;
+    wire read_bank1 = fetch_group && display_bank;
+    wire write_bank0 = capture_group && !write_bank;
+    wire write_bank1 = capture_group && write_bank;
+    wire [ADDR_WIDTH-1:0] bank0_addr = write_bank0 ? write_addr[ADDR_WIDTH-1:0] : read_addr;
+    wire [ADDR_WIDTH-1:0] bank1_addr = write_bank1 ? write_addr[ADDR_WIDTH-1:0] : read_addr;
     reg [7:0] q0, q1;
+    always @(posedge clk_27m) begin
+        if (write_bank0) bank0[bank0_addr] <= data_sync;
+        else if (read_bank0) q0 <= bank0[bank0_addr];
+    end
+    always @(posedge clk_27m) begin
+        if (write_bank1) bank1[bank1_addr] <= data_sync;
+        else if (read_bank1) q1 <= bank1[bank1_addr];
+    end
+
     reg de_d, hs_d, vs_d, image_d, lower_d, valid_d, bank_d;
     reg [1:0] bit_d;
     always @(posedge clk_27m) begin
-        q0 <= bank0[read_addr]; q1 <= bank1[read_addr];
         de_d <= active_now;
         hs_d <= !(h >= H_ACTIVE+H_FRONT && h < H_ACTIVE+H_FRONT+H_SYNC);
         vs_d <= !(v >= V_ACTIVE+V_FRONT && v < V_ACTIVE+V_FRONT+V_SYNC);
